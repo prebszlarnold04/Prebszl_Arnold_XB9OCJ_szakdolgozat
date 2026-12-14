@@ -1,0 +1,36 @@
+# wandb helyi naplói és szinkronizálatlan futások
+wandb/
+runs/
+
+# virtuális környezetek (uv, venv)
+.venv/
+venv/
+env/
+uv.lock
+
+# modellsúlyok és checkpointok (nagy bináris fájlok, nem valók gitbe)
+*.pth
+*.pt
+*.onnx
+cpd_model_weights.pth
+
+# futási naplók és kimenetek
+training_history.json
+*.log
+*.txt
+cpd_architecture.egg-info/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+pyproject.toml
+.pytest_cache/
+
+# IDE és rendszerfájlok (VS Code, Ubuntu)
+.vscode/
+.DS_Store
+
+# Claude
+.claude/
