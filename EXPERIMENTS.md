@@ -1,367 +1,343 @@
-# Kísérleti protokoll a szakdolgozathoz (A–F ágak, ablációk, robusztusság)
+# Kísérletek: protokoll, ágak és eredmények
 
-Ez a csomag a meglévő pipeline-t egészíti ki úgy, hogy a dolgozat összes kísérleti ága
-ugyanazon a protokollon fusson: azonos 5-fold StratifiedGroupKFold, azonos seedek (42–46),
-azonos metrikák és kimeneti formátum. A meglévő fájlok (train_cpd.py, cpd_model_zone.py,
-datahandler.py, label_parser_zala.py, calibrate_zones.py) **nem változtak**; minden új funkció
-új fájlban van, és kapcsolóval érhető el. Az alapértelmezés továbbra is a D ág
-(cross_attn, β = 6,0, önfigyelem, kemény negatív 3/2).
+A dokumentum a szakdolgozat kísérleteit foglalja össze: milyen protokollon futottak, melyik ág mit
+változtat a D alapmodellhez képest, és mik lettek a végleges eredmények. Minden ág ugyanazon a
+protokollon fut: 5-fold StratifiedGroupKFold, seed 42-46, azonos metrikák és kimeneti formátum. Az
+alapmodell a D (ZoneROICPD: cross_attn, β = 6,0, önfigyelem, kemény negatív súlyozás 3/2).
 
 ## 1. Fájlok
 
 | Fájl | Szerep |
 |---|---|
+| `train_cpd.py` | a D tanítási ciklusa és metrikái; a kísérleti kód erre épül |
+| `cpd_model_zone.py` | a ZoneROICPD (D) modell |
+| `cpd_model.py` | a korábbi CoreDualBranchCPD (B ág) |
 | `exp_arms.py` | az ágak egyetlen nyilvántartása, a D-től való eltérésként megadva |
-| `exp_train.py` | egy (ág, seed) futás: konfiguráció feloldása, tanítás, OOF, summary.json, erőforrásmérés |
-| `exp_data.py` | protokoll-foldok, R1 (foldonkénti zónatérkép), R2 (szcenárió-csoportok), rövid ablak kiértékeléskor, pontfelhő-adathalmaz |
-| `exp_metrics.py` | önálló metrikák az OOF CSV-kből (a train_cpd definícióival azonosak) + jelenetszintű metrikák |
-| `cpd_model_zone_exp.py` | a ZoneROICPD ablációs változata (E3, E5, I1–I4) |
-| `cpd_model_pointcloud.py` | F1/F2: PointNet-lite, zónánkénti pooling |
-| `extract_pointcloud.py` | CA-CFAR a meglévő resp_power térképeken, K = 64 pont, információvesztés-mérés |
-| `plot_pointcloud_check.py` | ellenőrző ábra (16 cm, 300 dpi) |
-| `hybrid_oof.py` | H0: a D és egy olcsó ág késői fúziója és kaszkádja a kész OOF-okból, tanítás nélkül |
-| `cpd_model_hybrid.py` | H1: a D és az F zónatokenjeinek fúziója az önfigyelés előtt (kiegészítő ág) |
+| `exp_train.py` | egy (ág, seed) futás: konfiguráció, tanítás, OOF-predikciók, summary.json, erőforrásmérés |
+| `exp_data.py` | protokoll-foldok, R1 (foldonkénti zónatérkép), R2 (szcenárió-csoportok), rövid ablak, pontfelhő- és hibrid-adathalmaz |
+| `exp_metrics.py` | önálló metrikák az OOF CSV-kből (a train_cpd definícióival azonosak) és jelenetszintű metrikák |
+| `cpd_model_zone_exp.py` | a ZoneROICPD ablációs változata (E3, E5, I1-I4) |
+| `cpd_model_pointcloud.py` | F1, F2: PointNet-lite, zónánkénti pooling |
+| `cpd_model_hybrid.py` | H1: a D és az F zónatokenjeinek fúziója az önfigyelem előtt |
+| `extract_pointcloud.py` | CA-CFAR a resp_power térképeken, K = 64 pont, információvesztés-mérés |
+| `plot_pointcloud_check.py` | ellenőrző ábra a pontfelhő-kinyeréshez |
+| `hybrid_oof.py` | H0: a D és egy olcsó ág késői fúziója és kaszkádja a kész OOF-predikciókból |
+| `bootstrap_csoport.py` | felvételcsoport-szintű bootstrap a fő ágakra és fúziókra |
 | `run_experiments.py` | ágak × seedek futtatója, folytatható |
-| `aggregate_results.py` | results_long.csv, ágankénti átlag ± szórás (CSV + Markdown), zavar- és lokalizációs mátrixok |
-| `check_runs.py` | a meglévő runs/cv_run/42–46 konfigurációjának ellenőrzése, a megfelelők átvétele |
-| `tests/` | egységtesztek, szintetikus adathalmaz, végponttól végpontig füstpróba |
+| `aggregate_results.py` | összesítés: ágankénti átlag ± szórás (CSV és Markdown), zavar- és lokalizációs mátrixok |
+| `check_runs.py` | régebbi D-futások konfigurációjának ellenőrzése és átvétele |
+| `tests/` | 78 teszt: egységtesztek, szintetikus adathalmaz, végponttól végpontig füstpróba |
 
 ## 2. Az egységes protokoll
 
-* **A seed vezérel mindent.** A fold-felosztás véletlenmagja maga a seed (`--fold-seed-mode seed`,
-  alapértelmezés), a belső validációs leválasztásé `seed + k`, az inicializálásé és az augmentációé
-  foldonként `seed + 1000·k`. Azonos seed → azonos fold minden ágon (teszt:
-  `tests/test_protocol.py::test_same_seed_same_folds_on_every_arm`). A foldonkénti újravetés miatt
-  egy megszakított és folytatott futás bitre ugyanazt adja, mint a megszakítás nélküli (ellenőrizve).
-* **Eltérés a korábbi train_cpd.py-tól:** ott a `fold_seed` fixen 42 volt, és csak a modell seedje
-  változott. A régi viselkedés `--fold-seed-mode fixed` kapcsolóval elérhető. Emiatt a meglévő
-  D futások közül valószínűleg csak a 42-es felel meg az új protokollnak (lásd 6. pont, `check_runs.py`).
-* **Metrikák**: a train_cpd.zone_report összes mérőszáma, kiegészítve jelenetszintű AUROC-val,
-  érzékenységgel, specificitással, F1-gyel és téves riasztási aránnyal tárgyas/bábus és üres
-  jeleneteken (ez az A ág közös nyelve a többivel). Jelenetpontszám = a zónavalószínűségek maximuma.
-* **Kimenet minden ágon azonos sémájú**: `oof_predictions.csv` (Filename, Recording, Group, Fold,
-  Dataset, Scene_Class, Live_*, Seat_*, p_D … p_RR, p_scene). Az A ágnál a zónaoszlopok üresek.
-* **summary.json**: `status`, `arm`, `seed`, `fold_seed`, `folds_hash`, `cfg_hash`, `n_params`,
-  `input_keys`, a teljes **feloldott** `cfg` (modelltípus, model_kwargs, bemenetek, kemény negatív
-  szorzók, augmentáció, crop, R1/R2, zone_map útja és md5-je, pontfelhő md5), `scene` metrikák,
-  `zone_table`, `resources`, foldonkénti adatok (epochok, legjobb val loss, R1 tartalékzónák), verziók.
+* **A seed vezérel mindent.** A fold-felosztás véletlenmagja maga a seed (`--fold-seed-mode seed`),
+  a belső validációs leválasztásé `seed + k`, az inicializálásé és az augmentációé foldonként
+  `seed + 1000·k`. Azonos seed mellett minden ág ugyanazt a felosztást kapja
+  (`tests/test_protocol.py`), és egy megszakított, majd folytatott futás bitre ugyanazt adja.
+  A korábbi `train_cpd.py` fix 42-es fold-seeddel dolgozott; a régi viselkedés a
+  `--fold-seed-mode fixed` kapcsolóval érhető el.
+* **Adat:** 106 felvétel, 1631 nyolcmásodperces ablak, 99 felvételcsoport. Osztályonként: Living 75
+  felvétel (1115 ablak), Object 27 (441), Empty 4 (75). Az egyszemélyes ablakok száma 868.
+* **Kimenet minden ágon azonos sémájú:** `oof_predictions.csv` (Filename, Recording, Group, Fold,
+  Dataset, Scene_Class, Live_*, Seat_*, p_D … p_RR, p_scene); az A ágnál a zónaoszlopok üresek. A
+  `summary.json` a teljes feloldott konfigurációt, a konfiguráció hash-ét, a paraméterszámot, a
+  metrikákat és az erőforrásokat tartalmazza.
 
-### Metrikák definíciói (exp_metrics.py, aggregate_results.py)
+### Metrikák
 
-**Közös szabályok.**
-* *Egység:* egy ablak (80 frame, 8 s) egy zónára vonatkozó döntése (ablak × zóna). A „jelenet" a jelenetszintű
-  metrikáknál is egy ablak; a felvételszintű `Scene_Class` (Living / Object / Empty) csak címke.
-* *Küszöb:* fix 0,5 (`tune_threshold = False`), a teszt-fold nem vesz részt a küszöb- vagy modellválasztásban;
-  a korai leállás a belső validációs csoportokon fut. Az AUROC és a lokalizáció küszöbfüggetlen.
-* *Poolozás:* a metrikák a seedenként összegyűjtött (poolozott) out-of-fold predikciókból készülnek, nem a
-  foldonkénti értékek átlagából. A kettő eltérhet (pl. az AUROC-nál a poolozott érték a fold-modellek
-  kalibrációs különbségeit is bünteti).
-* *Mikró / makró:* a mikró a zónák TP/FP/FN/TN összegéből számol; a makró a zónánkénti értékek egyszerű átlaga
-  (a zónák egyenlő súlyúak, a NaN-t kihagyja). A D és FP zóna kevés felvételből áll (6–6 egyszemélyes felvétel).
-* *Nem definiált érték:* a recall, a specificitás és az AUROC NaN, ha nincs pozitív vagy negatív eset.
-  A precision és az F1 jelenleg 0,0 (és nem NaN), ha TP + FP = 0, illetve TP = 0; az OOF-táblákban ilyen eset
-  nem fordul elő, a foldonkénti sorokban igen (a D/FP zónában 95 zóna × fold sorban nincs pozitív ablak).
-* *± érték:* a seedek közötti szórás (ddof = 1, n = 5). A seed a fold-felosztást és az inicializálást változtatja;
-  ugyanaz az ablak- és felvételhalmaz (1631 ablak, 99 csoport) van minden seed alatt, ezért ez nem adat-mintavételi
-  bizonytalanság. A független egység a felvétel/csoport; az „Empty" osztály csak 4 felvétel (75 ablak), az „Object" 27
-  (441 ablak), a „Living" 75 (1115 ablak).
-
-**Zónaszintű mérőszámok** (zónák: D, FP, RL, RC, RR):
+* *Egység:* egy ablak (80 frame, 8 s) egy zónára vonatkozó döntése. A jelenetszintű metrikáknál is
+  ablak az egység; a felvételszintű `Scene_Class` (Living / Object / Empty) csak címke.
+* *Küszöb:* fix 0,5. A tesztfold nem vesz részt a küszöb- vagy modellválasztásban, a korai leállás a
+  belső validációs csoportokon dönt. Az AUROC és a lokalizáció küszöbfüggetlen.
+* *Poolozás:* a metrikák a seedenként összegyűjtött out-of-fold predikciókból készülnek, nem a
+  foldonkénti értékek átlagából.
+* *± érték:* a seedek közötti szórás (ddof = 1, n = 5). Minden seed ugyanazt az ablak- és
+  felvételhalmazt használja, ezért ez a tanítás és a felosztás véletlenségét méri, nem az
+  adatmintavételét. Az adatmintavételi bizonytalanságot a csoportszintű bootstrap adja (4.6).
 
 | Mérőszám | Definíció | Megjegyzés |
 |---|---|---|
-| Accuracy | (TP + TN) / N, mikró: a poolozott cellákon | a triviális „minden zóna üres" prediktor 0,833; ehhez kell viszonyítani |
-| Precision | TP / (TP + FP) | |
-| Recall | TP / (TP + FN); Makro-recall: a zónák átlaga | |
-| Mikro-F1 | a poolozott TP/FP/FN-ből, a pozitív osztályra | |
-| Specificitás (zóna, mikró) | TN / (TN + FP) a poolozott cellákon | **nem azonos** a jelenetszintű specificitással |
-| Lokalizáció (kiegyens.) | csak az egyszemélyes ablakokon (868 az 1631-ből): a valós zóna vs. a legnagyobb valószínűségű zóna, a zónánkénti recall átlaga | véletlen szint 0,20, többségi baseline 0,357; a kétszemélyes és üres ablakokat nem értékeli |
-| AUROC (zóna) | zónánként a poolozott OOF-on; a makró a zónák átlaga | |
-| Legrosszabb zóna tárgy-FP (zónaszint) | zónánként azon ablakok pozitív predikciós aránya, ahol az adott zónában `dummy` / `object` / `child_seat` ül; az érték a zónák maximuma | a nevezőben olyan ablakok is vannak, ahol egy *másik* zónában élő ember ül, ezért szomszédzóna-keveredést is mér; **nem jelenetszintű téves riasztás**, és a maximum felfelé torzít |
+| Mikro-F1 | a zónákon poolozott TP/FP/FN-ből | a fő zónaszintű mérőszám |
+| Makro-recall | a zónánkénti recall átlaga | |
+| Specificitás (zóna) | TN / (TN + FP) a poolozott cellákon | nem azonos a jelenetszintű specificitással |
+| Lokalizáció (kiegyens.) | egyszemélyes ablakokon a legnagyobb valószínűségű zóna egyezik-e a valódival, a zónánkénti találati arány átlaga | véletlen szint 0,20 |
+| Jelenet-AUROC | van-e élő ember a járműben; pontszám = a zónavalószínűségek maximuma | az A ág ezen mérhető össze a többivel |
+| Legrosszabb zóna tárgy-FP | zónánként a tárgyas, bábus vagy gyerekülés-zónák pozitív aránya, a zónák maximuma | szomszédzóna-áthallást is mér, felfelé torzít |
+| Jelenet tárgy-FP | az Object jelenetek ablakainak aránya, ahol a jelenetpontszám ≥ 0,5 | |
+| Szomszédzóna-téves | nem élő zóna téves pozitív aránya, ha a szomszédos ülésen élő ember ül | |
 
-**Jelenetszintű mérőszámok** (minden ág, az A-val összevethető): jelenetpontszám = a zónavalószínűségek maximuma
-(az A ágnál a logisztikus regresszió kimenete); pozitív döntés, ha ≥ 0,5. Pozitív eset: bárhol élő utas (`y_any`); negatív:
-tárgy vagy üres jelenet.
-
-| Mérőszám | Definíció |
-|---|---|
-| Jelenet-AUROC | AUROC(`y_any`, jelenetpontszám) |
-| Érzékenység / Specificitás (jelenet) / Precision / F1 | a fenti pozitív/negatív felosztáson |
-| Jelenet tárgy-FP (jelenetszint) | a `Scene_Class = Object` ablakok azon aránya, ahol a jelenetpontszám ≥ küszöb |
-| Jelenet téves riasztás (üres) | ugyanez az `Empty` ablakokra (felbontása 1/75) |
-
-A jelenetszintű F1 és érzékenység prevalenciafüggő (1115 : 516 az élő : nem élő arány), ezért a Mikro-F1-gyel
-nem összemérhető.
-
-**Erőforrások.** *Paraméter:* a `requires_grad` paraméterek összege (az A ágnál 7 = 6 együttható + torzítás; a
-StandardScaler és a jellemzőszámítás költsége nincs benne). *FLOPs:* `FlopCounterMode` + az LSTM analitikus
-költsége, 1 MAC = 2 FLOP, csak mátrixműveletek, véletlen bemeneten. *CPU-idő:* eval mód, 1 szál, batch = 1,
-3 bemelegítő futás, 20 mérés mediánja, ágankénti egyetlen mérés (minden seedre azonos); az értékek terhelésfüggők,
-a kis különbségek zajnak tekintendők. *CFAR-idő:* 12 valós ablak × 3 ismétlés (36 mérés) mediánja.
-
-**Aggregált kimenetek** (`aggregate_results.py`): `results_by_arm.md` (fő tábla), `results_scene_level.md`
-(jelenetszintű), `results_supplementary.md` (makró accuracy/precision/F1, zóna-AUROC, triviális baseline,
-ablakszámok), `results_by_zone.md/.csv` (zónánkénti tábla ágankként).
+**Erőforrások.** Paraméter: a tanítható paraméterek száma. FLOPs: `FlopCounterMode` és az LSTM
+analitikus költsége (1 MAC = 2 FLOP). Eval módban a PyTorch figyelmi rétegei fuzionált kernelt
+hívnak, amit a számláló nem lát, ezért a számlálás train módban, `no_grad` mellett fut. CPU-idő: eval
+mód, 1 szál, batch = 1, 3 bemelegítés után 20 mérés mediánja, ágankénti egyetlen mérés; az értékek
+terhelésfüggők, a kis különbségek zajnak tekintendők. A pontfelhős ágaknál a CA-CFAR pontkinyerés
+ideje (kb. 1,6 ms) külön szerepel. A sűrű térképek előállítása minden ágnak közös, ezért egyik
+időben sincs benne.
 
 ## 3. Az ágak
 
-| Ág | Változtatás a D-hez képest | Kapcsolók (exp_train) | KK |
+| Ág | Változtatás a D-hez képest | Kapcsolók (exp_train) |
+|---|---|---|
+| A | jelenetszintű logisztikus regresszió 6 kézi jellemzőn | `--arm A` |
+| B | CoreDualBranchCPD, bemenet spatial + liveness | `--arm B` |
+| C | kemény ROI-pooling, önfigyelem és kemény negatív nélkül (kumulatív) | `--roi-mode pool --no-self-attention --no-hard-neg` |
+| Ciso | csak a kemény ROI-pooling | `--roi-mode pool` |
+| D | alapmodell | |
+| E1 | önfigyelem nélkül | `--no-self-attention` |
+| E2 | kemény negatív súlyozás nélkül (a zónánkénti kiegyensúlyozás marad) | `--no-hard-neg` |
+| E3 | BiLSTM helyett transzformátor-kódoló, szinuszos pozíciókódolással | `--temporal transformer` |
+| E3np | E3 pozíciókódolás nélkül | `--arm E3np` |
+| E4_β | zóna-prior erőssége, β ∈ {0; 1,5; 3; 6; 12} (E4_6 = D) | `--cross-attn-bias β` |
+| E5 | időbeli modul helyett időátlag | `--temporal mean` |
+| E6_T′ | T′ ∈ {20; 40; 60} frame tanításkor és kiértékeléskor | `--crop-frames T′` |
+| E6x_T′ | mint E6, de csak a spatial bemenettel | `--arm E6x_20` |
+| I1-I4 | bemenetek: spatial / +resp_power / +resp_ratio / csak légzési zónastatisztikák | `--inputs ...` |
+| F1, F2 | CFAR-pontfelhő, PointNet-lite (F2: + zónák közötti önfigyelem) | `--arm F1` |
+| H1 | a D és az F zónatokenjeinek fúziója egy modellben | `--arm H1` |
+
+Robusztussági változatok (bármely ágra): R1 `--r1` foldonkénti zónatérkép csak tanítóadatból; R2 `--r2`
+szigorúbb csoportosítás (a 2026_09 kampányban a csak légzésszámban eltérő felvételek egy csoportba
+kerülnek). A futások külön könyvtárba kerülnek (`D_R1`, `D_R2`, `D_R1_R2`).
+
+### Megvalósítási részletek
+
+* **E3.** A ZoneROICPD eredeti transzformátor-ága pozíciókódolás nélküli, így a frame-sorrendre
+  érzéketlen halmazmodell. Az E3 ezért szinuszos pozíciókódolást kap; az eredeti változat az E3np.
+* **E5.** A kereszt-figyelem kimenetét a meglévő vetítés frame-enként 96 dimenzióra képezi, ezeket a
+  T tengely mentén átlagolja. Ez pontosan a BiLSTM helyére lép; a token mérete (96 + 48 = 144) nem
+  változik, a paraméterszám a BiLSTM 56 064 paraméterével csökken.
+* **E6 korlátja.** A rövid ablak csak a spatial térkép időtengelyét vágja, újrakinyerés nélkül. A
+  légzéstérképek és a statikus háttér levonása a teljes 80 frame-ből készül, ezért az E6 eredménye
+  optimista. Az E6x ezt kerüli meg: csak a spatial bemenetet használja.
+* **I1-I4.** Az elhagyott bemenethez nem készül normalizálási statisztika; a token mérete igazodik
+  (I1: 96, I2/I3: 144, I4: 48).
+* **ZoneROICPDExp = ZoneROICPD.** Alapkapcsolókkal a kísérleti modell paraméterei, inicializálása és
+  kimenete azonos az eredetivel (teszt), így minden abláció pontosan egy változtatás.
+* **F ág, pontfelhő.** CA-CFAR a resp_power térképen, elevációnként, a range-azimut síkon; előre
+  rögzített paraméterekkel (védőcellák 1 × 1, tanulócellák 3 × 2, N = 54, Pfa = 10⁻³, α = 7,37, azaz
+  8,7 dB), hangolás nélkül, így foldfüggetlen és szivárgásmentes. A K = 64 legerősebb pont marad;
+  pontonként távolság, azimut, eleváció, teljesítmény és resp_ratio (64 × 5 = 320 érték, 1280 B, a
+  sűrű bemenet kb. 1/115-e). Sebességjellemző nincs, mert a lánc zérus-Doppler kiemelésű. Zónához
+  rendelés a legnagyobb maszksúly szerint.
+* **H0** (`hybrid_oof.py`): tanítás nélkül, a kész OOF-predikciókból. Átlag-fúzió zónánként, illetve
+  kaszkád, amelyben az olcsó ág jelenetpontszáma kapuz, és a D csak az átengedett ablakokon fut. A
+  kapuküszöb foldonként az olcsó ág belső validációs predikcióiból jön (a validációs élő ablakok r
+  hányada jusson át), tesztcímke nélkül. A D+D kontroll két eltérő seedű D átlaga (seed s és s + 5).
+* **H1-döntési szabály** (előre rögzítve): a H1 tanítása akkor indokolt, ha az átlag-fúzió páros
+  javulása a D-hez képest a mikro-F1-ben vagy a lokalizációban nagyobb a D seedszórásánál, és a seedek
+  legalább 80%-ában pozitív.
+* **H1** (`cpd_model_hybrid.py`): a D zónatoken-útvonala (önfigyelem és fej nélkül) és az F
+  zónatokenje zónánként összefűzve, vetítve (288 → 144), majd a D-vel azonos önfigyelem és közös fej.
+  Augmentációnál a pontfelhő ugyanazt a range-eltolást és erősítést kapja, mint a sűrű térkép.
+
+## 4. Eredmények
+
+Minden érték out-of-fold, seed 42-46, átlag ± seedszórás, küszöb 0,5. A D a 47-51-es seedeken is
+lefutott, és ott kissé másképp teljesített (lokalizáció kb. 0,94 a 0,909 helyett), ezért az
+összevetések mindig a 42-46-os D-hez párosítva készültek.
+
+### 4.1 Fő ágak
+
+| Ág | Mikro-F1 | Lokalizáció | Jelenet-AUROC | Paraméter | FLOPs | CPU (ms) | Bemenet (B) |
+|---|---|---|---|---|---|---|---|
+| A | – | – | 0,988 ± 0,001 | 7 | – | – | 278 016 |
+| D | 0,870 ± 0,025 | 0,909 ± 0,019 | 0,987 ± 0,007 | 283 009 | 0,625 G | 59,9 | 147 456 |
+| I4 | 0,760 ± 0,008 | 0,913 ± 0,007 | 0,999 ± 0,000 | 24 481 | 0,30 M | 1,5 | 24 576 |
+| F1 | 0,627 ± 0,012 | 0,719 ± 0,009 | 0,884 ± 0,009 | 60 881 | 1,68 M | 1,1 + 1,6 CFAR | 1 280 |
+| F2 | 0,664 ± 0,017 | 0,741 ± 0,021 | 0,922 ± 0,009 | 228 353 | 3,35 M | 1,6 + 1,6 CFAR | 1 280 |
+| H1 | 0,885 ± 0,020 | 0,905 ± 0,036 | 0,992 ± 0,006 | 371 585 | 0,627 G | 68,2 + 1,6 CFAR | 148 736 |
+
+Az A ág jelenetszintű mutatói a D-hez képest: jelenet-F1 0,957 a 0,975-tel szemben, érzékenység 0,934
+a 0,966-tal szemben, téves riasztás tárgyas jeleneten 0,038, üres jeleneten 0,032. A szétválasztás
+(AUROC) tehát azonos, a különbség a fix küszöbön az A alacsonyabb érzékenységéből jön. A hat
+jellemző közül a `resp_ratio_at_top` önmagában is kb. 0,99-es AUROC-ot ad.
+
+### 4.2 Ablációk
+
+| Ág | Mikro-F1 | Lokalizáció | Jelenet-AUROC | Paraméter | FLOPs |
+|---|---|---|---|---|---|
+| B | 0,851 ± 0,019 | 0,898 ± 0,039 | 0,994 ± 0,003 | 281 413 | 0,638 G |
+| C | 0,863 ± 0,023 | 0,913 ± 0,041 | 0,991 ± 0,003 | 106 897 | 0,493 G |
+| Ciso | 0,860 ± 0,026 | 0,914 ± 0,034 | 0,988 ± 0,007 | 274 369 | 0,494 G |
+| E1 | 0,861 ± 0,024 | 0,907 ± 0,040 | 0,983 ± 0,013 | 115 537 | 0,623 G |
+| E2 | 0,869 ± 0,020 | 0,920 ± 0,025 | 0,991 ± 0,005 | 283 009 | 0,625 G |
+| E3 | 0,877 ± 0,022 | 0,916 ± 0,022 | 0,989 ± 0,005 | 301 729 | 0,652 G |
+| E3np | 0,872 ± 0,011 | 0,897 ± 0,033 | 0,993 ± 0,005 | 301 729 | 0,652 G |
+| E4_0 | 0,878 ± 0,020 | 0,916 ± 0,024 | 0,994 ± 0,006 | 283 009 | 0,625 G |
+| E4_1.5 | 0,870 ± 0,013 | 0,909 ± 0,022 | 0,987 ± 0,010 | 283 009 | 0,625 G |
+| E4_3 | 0,877 ± 0,019 | 0,914 ± 0,023 | 0,985 ± 0,009 | 283 009 | 0,625 G |
+| E4_12 | 0,875 ± 0,017 | 0,909 ± 0,032 | 0,989 ± 0,012 | 283 009 | 0,625 G |
+| E5 | 0,869 ± 0,030 | 0,907 ± 0,032 | 0,989 ± 0,006 | 226 945 | 0,581 G |
+| E6_20 | 0,876 ± 0,016 | 0,920 ± 0,021 | 0,992 ± 0,005 | 283 009 | 0,158 G |
+| E6_40 | 0,872 ± 0,013 | 0,916 ± 0,016 | 0,988 ± 0,011 | 283 009 | 0,314 G |
+| E6_60 | 0,866 ± 0,021 | 0,904 ± 0,040 | 0,987 ± 0,010 | 283 009 | 0,469 G |
+| E6x_20 | 0,866 ± 0,019 | 0,907 ± 0,023 | 0,991 ± 0,005 | 185 185 | 0,157 G |
+| E6x_40 | 0,864 ± 0,020 | 0,903 ± 0,038 | 0,990 ± 0,008 | 185 185 | 0,312 G |
+| E6x_60 | 0,868 ± 0,022 | 0,895 ± 0,032 | 0,988 ± 0,006 | 185 185 | 0,468 G |
+| I1 | 0,869 ± 0,028 | 0,897 ± 0,049 | 0,982 ± 0,010 | 185 185 | 0,624 G |
+| I2 | 0,870 ± 0,023 | 0,903 ± 0,026 | 0,988 ± 0,010 | 282 817 | 0,625 G |
+| I3 | 0,876 ± 0,009 | 0,909 ± 0,027 | 0,990 ± 0,006 | 282 817 | 0,625 G |
+
+A B, az E4_0 és az E6_20 sora a 10 seed (42-51) átlaga, a többi az 5 seedé (42-46). Páros t-próba
+és Holm-korrekció után (177 teszt) egyik abláció sem különbözik szignifikánsan a D-től. Öt
+seed mellett ez annyit jelent, hogy a hatás nem választható el a tanítás véletlenségétől, nem azt,
+hogy az elemek egyenértékűek.
+
+A 2 s-os, csak spatial bemenetű E6x_20 a D költségének kb. negyedével (0,157 G FLOPs) nem tér el
+kimutathatóan a D-től.
+
+### 4.3 Robusztusság
+
+| Változat | Mikro-F1 | Lokalizáció | Jelenet-AUROC |
 |---|---|---|---|
-| A | jelenetszintű logisztikus regresszió 6 kézi jellemzőn | `--arm A` | KK2 |
-| B | CoreDualBranchCPD, bemenet **spatial + liveness** | `--arm B` | KK4 |
-| C | kemény ROI-pooling, önfigyelem nélkül, kemény negatív nélkül (kumulatív) | `--roi-mode pool --no-self-attention --no-hard-neg` | KK4 |
-| Ciso | csak a kemény ROI-pooling (önfigyelem és kemény negatív bekapcsolva) | `--roi-mode pool` | KK4 |
-| D | változatlan | | KK1–4 |
-| E1 | önfigyelem nélkül | `--no-self-attention` | KK4 |
-| E2 | kemény negatív szorzók = 1 (a zónánkénti kiegyensúlyozás marad) | `--no-hard-neg` | KK4 |
-| E3 | BiLSTM helyett transzformátor-kódoló, szinuszos pozíciókódolással | `--temporal transformer` | KK3 |
-| E4_β | β ∈ {0; 1,5; 3; 6; 12} (E4_6 = D, nem fut újra) | `--cross-attn-bias β` | KK4 |
-| E5 | időbeliség nélkül (időátlag) | `--temporal mean` | KK3 |
-| E6_T′ | T′ ∈ {20; 40; 60} frame tanításkor és kiértékeléskor | `--crop-frames T′` | KK3 |
-| I1–I4 | spatial / +resp_power / +resp_ratio / csak ZoneStats | `--inputs spatial,resp_power` | KK2 |
-| F1, F2 | pontfelhő, PointNet-lite (F2: + önfigyelem) | `--arm F1` | KK1, KK2 |
+| D | 0,870 ± 0,025 | 0,909 ± 0,019 | 0,987 ± 0,007 |
+| D_R1 | 0,868 ± 0,023 | 0,923 ± 0,023 | 0,989 ± 0,005 |
+| D_R2 | 0,850 ± 0,024 | 0,925 ± 0,017 | 0,991 ± 0,008 |
+| D_R1_R2 | 0,855 ± 0,020 | 0,924 ± 0,025 | 0,991 ± 0,006 |
+| I4_R1 | 0,745 ± 0,009 | 0,884 ± 0,018 | 0,998 ± 0,001 |
 
-A C három kapcsolója külön-külön is használható (exp_train.py és train_cpd.py is).
+A jelenetszint robusztus. A zónaszintű mikro-F1 R2 alatt kb. 0,02-vel, a 2026_09 kampányon kb.
+0,03-mal csökken, vagyis az alap felosztás a közel ismétlődő felvételek miatt kissé optimista. Az R1
+hatása elhanyagolható, a globális zónatérkép tehát nem okoz érdemi szivárgást. Tartalékzónára az R1
+alatt egyetlen foldban sem volt szükség. Az R2 alatti eltérő foldok miatt ezek nem páros összevetések.
 
-### Megvalósítási döntések, amelyeket a dolgozatban érdemes rögzíteni
+Kampányonként a D mikro-F1-e 0,939 (2026_07) és 0,836 (2026_09). A kampányközi romlás minden
+térképes ágat érint, a légzéstérképes I4-et nem.
 
-* **E3.** A cpd_model_zone eredeti `use_transformer=True` ága pozíciókódolás nélküli, ami a
-  frame-sorrendre érzéketlen halmazmodell (teszt igazolja). Az E3 ezért szinuszos pozíciókódolást
-  kap (paramétermentes, bármely T′-re működik). Az eredeti változat kiegészítő ágként `E3np` néven
-  futtatható.
-* **E5 pontos változata.** A kereszt-figyelem (ROI) kimenetét a meglévő vetítés (Linear 2C → 96,
-  LayerNorm, SiLU) frame-enként 96 dimenzióra képezi; ezeket a zónánkénti frame-vektorokat a T
-  tengely mentén egyszerűen átlagoljuk. Ez pontosan a BiLSTM + időátlag helyére lép, a token
-  mérete (96 + 48 = 144) és a modell többi része változatlan; a paraméterszám pontosan a BiLSTM
-  56 064 paraméterével csökken.
-* **E6 korlátja.** A rövid ablak a spatial térkép időtengelyét vágja (tanításkor véletlen,
-  kiértékeléskor középső T′ frame), újrakinyerés nélkül. Két dolog azonban a 80 frame-es ablakból
-  marad: (1) a resp_power és resp_ratio ablakszintű térkép (időtengelye nincs), (2) a spatial
-  térkép statikus háttérkivonása a 80 frame-es átlaggal történt. Az E6 tehát a **tér-időbeli ág
-  megfigyelési hosszát** méri, nem egy teljesen rövid megfigyelést. A légzéstérkép hatása nélküli
-  változat kiegészítő ágként fut: `E6x_20/40/60` (csak spatial). A valóban rövid megfigyeléshez az
-  extraktort kellene rövidebb ablakkal újrafuttatni.
-* **I1–I4.** Az elhagyott bemenetekhez nem készül normalizálási statisztika és nem töltődik be
-  adat; a token mérete igazodik (I1: 96, I2/I3: 144, I4: 48), a fejek és az önfigyelem ehhez
-  méreteződnek.
-* **ZoneROICPDExp = ZoneROICPD.** Alapkapcsolókkal a kísérleti modell modulnevei, paraméterei,
-  inicializálása és kimenete azonos az eredetivel (teszt), így az ablációk tényleg egyetlen
-  változtatást jelentenek.
+### 4.4 Késői fúzió és kaszkád (H0, D+D kontroll)
 
-### F ág: pontfelhő a meglévő térképekből
+| Módszer | Mikro-F1 | Lokalizáció | Jelenet-AUROC | Költség (D = 1) |
+|---|---|---|---|---|
+| D | 0,870 ± 0,025 | 0,909 ± 0,019 | 0,987 | 1,00× |
+| D+F1 átlag | 0,872 ± 0,018 | 0,925 ± 0,018 | 0,992 | 1,003× |
+| D+F2 átlag | 0,874 ± 0,018 | 0,932 ± 0,021 | 0,992 | 1,005× |
+| D+I4 átlag | 0,887 ± 0,019 | 0,954 ± 0,018 | 0,997 | 1,00× |
+| D+D átlag (kontroll) | 0,894 ± 0,013 | 0,942 ± 0,020 | 0,993 | 2,00× |
+| D+I4 kaszkád, r = 1 | 0,868 ± 0,024 | 0,903 ± 0,023 | 0,995 | 0,675× FLOPs |
 
-* **Bemenet: resp_power, nem a spatial időátlaga.** Indoklás: (1) a pontonként előírt eleváció
-  csak így adódik közvetlenül, mert a spatial már elevációra összegzett; (2) a resp_power a
-  légzéssávba eső dinamikus teljesítmény, a statikus clutter már kiesett, tehát ez felel meg a
-  klasszikus utastéri láncnak (statikus clutter eltávolítás, majd CFAR); (3) a resp_ratio
-  ugyanazon a rácson van, a pont 5. jellemzője cellapontosan kiolvasható.
-* **CA-CFAR, előre rögzített paraméterekkel** (semmilyen hangolás, így szivárgásmentes és
-  foldfüggetlen): elevációnként a range–azimut síkon, védőcellák 1 × 1, tanulócellák 3 × 2
-  (N = 54), Pfa = 10⁻³ → α = 7,37 (8,7 dB). Összevetésül a mérési konfiguráció a radar saját
-  CFAR-jára 9,0 dB-t ír elő. A K = 64 legerősebb pont marad, kitöltéssel és maszkkal.
-* **Pontjellemzők**: távolság (m, 0,0916 m/bin), azimut és eleváció (fok, λ/2 elemtávolságot
-  feltételezve), teljesítmény (dB), resp_ratio. Standardizálás a tanító fold pontjaiból.
-* **Zónához rendelés**: a legnagyobb maszksúlyú zóna (kemény hozzárendelés), az adatbetöltőben,
-  így a range-eltolás után is helyes; R1 mellett a fold saját zónatérképével.
-* **Modell**: megosztott MLP (5 → 64 → 128), zónánként átlag + maximum + log(1 + pontszám),
-  vetítés a D tokenméretére (144), üres zónánál tanulható „nincs pont” beágyazás, a D-vel azonos
-  közös fej, zónaazonosító beágyazás nélkül. F2 = F1 + ugyanaz a ZoneSelfAttention, mint a D-ben.
-* **Augmentáció**: pontelhagyás (10%), jitter, ±1 bin range-eltolás, és a D-vel azonos ±2,5 dB
-  globális erősítés-eltolás. Azimut-tükrözés nincs.
-* **Naplózás**: átlagos pontszám ablakonként, bemeneti méret (térkép: 147 456 B; pontfelhő:
-  1 280 B), paraméterszám, FLOPs, CPU inferenciaidő.
-* **Információvesztés (4.7)**: `pointcloud_info_loss.csv` minden F futásban (a fold saját
-  maszkjával) és az aggregátumban ágankénti átlaggal; a kinyeréskor a teljes zónatérképpel is
-  (`pointcloud_k64_info_loss.csv`, a K-vágás előtti összes detekcióra is).
+* A H0-szabály teljesült (D+I4 és D+F2 lokalizáció), ezért a H1 tanítása elindult. A D+D kontroll
+  csak ezután készült, és kiderült belőle, hogy a fúziós javulás nagy része általános ensemble-hatás:
+  két D átlaga legalább annyit javít, mint a D+F2.
+* A D+I4 lokalizációs javulása (+0,045) nagyobb a D+D-énél (+0,032), de a különbség nem szignifikáns:
+  a csoportszintű bootstrap intervalluma [−0,009; 0,044].
+* Kaszkád: az I4 kapuval r = 1 mellett a D az ablakok 67,4%-án fut, a mikro-F1 0,868 marad. r < 1
+  esetén a mikro-F1 gyorsan romlik (r = 0,90: 0,832). Az F2 kapu alig szűr (88% átengedés), az F1
+  egyáltalán nem.
+* A D hibáinak kb. fele olyan cellán van, ahol az olcsó ág helyes (F2: 0,49, I4: 0,51). A
+  hibakorreláció (phi) D-F2 0,29, D-I4 0,32, D-D 0,51.
 
-### Robusztussági kapcsolók (alapból KI)
+### 4.5 Modellen belüli fúzió (H1)
 
-* **R1 `--r1`**: foldonként a calibrate_zones.py a fold tanító felvételeiből (a teszt fold
-  kizárásával) építi a zónatérképet; a modell és a pontfelhő-ág is azt használja. Ha egy zónához a
-  fold tanítóhalmazában nincs egyszemélyes felvétel (R2 mellett gyakori, mert egy ülés összes
-  egyszemélyes felvétele egy csoport), a zóna a fold többszemélyes tanító felvételeiből
-  kalibrálódik; ezt a napló és a summary.json jelzi (`zone_map_fallback_zones`).
-* **R2 `--r2`**: a 2026_09 kampányban a csoport = üléskódok (a korrigált címkékből) + viselkedés
-  + külső mozgás + ablakállapot; a szcenárió-azonosító és a légzésszám nem része. A 2026_07
-  kampányban a felvétel marad.
-* R1/R2 futások külön könyvtárba kerülnek (`D_R1`, `D_R2`, `D_R1_R2`).
+| Változat | D Mikro-F1 | H1 Mikro-F1 | Δ Mikro-F1 (+) | D lok. | H1 lok. | Δ lok. (+) |
+|---|---|---|---|---|---|---|
+| alap | 0,870 | 0,885 | +0,016 (4/5) | 0,909 | 0,905 | −0,005 (2/5) |
+| R1 | 0,868 | 0,876 | +0,007 (4/5) | 0,923 | 0,935 | +0,012 (3/5) |
+| R2 | 0,850 | 0,873 | +0,023 (5/5) | 0,925 | 0,930 | +0,005 (3/5) |
+| R1+R2 | 0,855 | 0,854 | −0,001 (3/5) | 0,924 | 0,924 | −0,000 (2/5) |
 
-## 4. Erőforrások (mérve, a teljes mérésű rácson: R = 24, EL = 8, AZ = 16)
+* Egyik változat sem teljesíti az előre rögzített szabályt, és egyik sem szignifikáns. A lokalizáció
+  nem javul.
+* A H1 a lokalizációban mindhárom késői fúziónál gyengébb (D+F2: −0,028, D+I4: −0,049, D+D: −0,037).
+* A hatás a nehezebb 2026_09 kampányra és az FP, RC zónára koncentrálódik. A D-H1 hibakorreláció
+  0,59-0,62, magasabb a D-D-énél.
+* A H1_R1_R2 seed 42-es futása kiugróan gyenge (mikro-F1 0,793); a hivatalos érték ezzel együtt
+  számolt, a kizárása utólagos döntés lenne.
 
-| Ág | Paraméter | FLOPs / ablak | Bemenet (B) |
+### 4.6 Csoportszintű bootstrap
+
+A 99 felvételcsoport 2000-szeres, visszatevéses újramintavételezése, minden ágra ugyanazokkal a
+mintákkal; 95%-os percentilis intervallum, a D-hez mért páros különbséggel.
+
+| Ág | Mérőszám | Érték [95% CI] | Különbség a D-hez [95% CI] |
 |---|---|---|---|
-| B | 281 413 | 0,638 G | 130 560 |
-| C | 106 897 | 0,493 G | 147 456 |
-| Ciso | 274 369 | 0,494 G | 147 456 |
-| D | 283 009 | 0,625 G | 147 456 |
-| E1 | 115 537 | 0,623 G | 147 456 |
-| E3 | 301 729 | 0,652 G | 147 456 |
-| E5 | 226 945 | 0,581 G | 147 456 |
-| E6_20 / 40 / 60 | 283 009 | 0,158 / 0,314 / 0,469 G | 55 296 / 86 016 / 116 736 |
-| I1 | 185 185 | 0,624 G | 122 880 |
-| I2, I3 | 282 817 | 0,625 G | 135 168 |
-| I4 | 24 481 | 0,30 M | 24 576 |
-| F1 | 60 881 | 1,68 M | 1 280 |
-| F2 | 228 353 | 3,35 M | 1 280 |
+| D | Mikro-F1 | 0,870 [0,828; 0,904] | |
+| D | Lokalizáció | 0,909 [0,834; 0,966] | |
+| I4 | Mikro-F1 | 0,760 [0,705; 0,815] | −0,109 [−0,165; −0,051] |
+| I4 | Jelenet-AUROC | 0,999 [0,997; 1,000] | +0,012 [0,002; 0,026] |
+| F1 | Mikro-F1 | 0,627 [0,576; 0,675] | −0,243 [−0,298; −0,188] |
+| F2 | Mikro-F1 | 0,664 [0,608; 0,716] | −0,206 [−0,265; −0,149] |
+| H1 | Mikro-F1 | 0,885 [0,849; 0,916] | +0,016 [0,005; 0,028] |
+| H1 | Lokalizáció | 0,905 [0,833; 0,958] | −0,005 [−0,027; 0,016] |
+| D+I4 | Lokalizáció | 0,954 [0,915; 0,982] | +0,045 [0,009; 0,099] |
+| D+D | Lokalizáció | 0,942 [0,886; 0,982] | +0,032 [0,013; 0,058] |
 
-A FLOPs-számlálás két csapdáját kezeli az `exp_train.count_flops`: eval módban a PyTorch
-figyelmi rétegei fuzionált kernelt hívnak, amit a FlopCounterMode nem lát, a CPU-s LSTM-et pedig
-egyáltalán nem számolja. Ezért a számlálás train módban fut, az LSTM analitikusan adódik hozzá
-(D: 44,2 MFLOP). **A dolgozat 0,58 GFLOP értéke ezek nélkül készült; a helyes érték 0,625 GFLOP.**
-Az inferenciaidőt a futtató a saját gépeden méri (CPU, 1 szál, batch = 1, 20 mérés mediánja).
-Az F ágaknál a `resources.json` és az összesítő tábla külön `CFAR (CPU, ms)` értéket is ad: a pontkinyerés
-(CA-CFAR minden elevációra, K = 64 pont) ideje ablakonként, 12 egyenletesen választott valódi ablakon,
-fájlbeolvasás nélkül; az `total_ms_median` a hálózat és a CFAR összege. A sűrű térképek előállítása
-(nyalábformálás, légzéssáv-számítás) a sűrű és a ritka ágnál közös, ezért egyik időben sincs benne;
-ezt a dolgozatban is ki kell mondani. A smoke-futás resources.json fájlját a teljes futás nem használja
-újra (külön gyökér), az F ágak mérése tehát a teljes futásnál készül.
+A D-n belüli intervallumok szélessége (mikro-F1 kb. ±0,04, lokalizáció kb. ±0,07) az adatmintavétel
+bizonytalanságát mutatja, ami nagyobb a seedszórásnál. A H1 mikro-F1-többlete a bootstrap szerint
+pozitív, a seedenkénti páros t-próba szerint viszont nem szignifikáns; a dolgozat ezért közepes-alacsony
+bizonyosságú eredményként kezeli.
 
-## 5. Parancsok
+### 4.7 Kiegészítő elemzések
+
+* **Pontfelhős információvesztés.** Az élő személlyel foglalt zónaablakok 31,4%-ában egyetlen CFAR-pont
+  sem esik a valódi ülészónába (hátsó jobb ülés: 53,6% lefedettség). A 64 pontos vágás ebben nem
+  játszik szerepet, a vágás előtti detekciókkal is ugyanez az arány; a veszteség a CFAR-küszöbölésből ered.
+* **Szomszédzóna-hiba.** A D-ben egy nem élő zóna 8,4%-ban lesz tévesen pozitív, ha a szomszédos
+  ülésen élő ember ül, távolabbi foglaltságnál 0,9%-ban, leginkább az FP zónában. Az önfigyelem, a
+  kemény negatív súlyozás és a zóna-prior ezt kimutathatóan nem csökkenti (E1: 0,070, E2: 0,099,
+  D: 0,084; külön, 34 tesztes Holm-család).
+* **Lokalizációs hibák.** A D hibái az első sorban, az I4-éi a hátsó jobb ülésen vannak; ez a D+I4
+  fúzió többletének valószínű oka.
+* **Mozgó utas.** A D az utast továbbra is észleli, de a lokalizáció romlik; az A élőészlelése
+  mozgásnál 0,80-ra, vegyes viselkedésnél 0,70-re esik; a pontfelhős ágaké összeomlik; az I4 nem
+  romlik. Kis részhalmazok (7-12 felvétel, mind a 2026_09-ből), próba nélkül.
+
+## 5. Következtetések és bizonyosságuk
+
+| # | Állítás | Bizonyosság |
+|---|---|---|
+| 1 | Jelenetszintű észleléshez nyugalmi utasnál a légzéstérkép (I4), sőt 6 kézi jellemző (A) is elég | magas (nyugalmi utasra) |
+| 2 | Zónalokalizációhoz a sűrű térbeli térkép kell (D 0,870 az I4 0,760-jával és az F 0,63-0,66-jával szemben) | magas |
+| 3 | A CFAR-pontfelhő információt veszít; a foglalt zónaablakok 31,4%-ában nincs pont | magas |
+| 4 | A pontfelhő a sűrű térkép mellé téve sem ad érdemben hozzá | közepes-magas |
+| 5 | A késői fúzió javulásának nagy része ensemble-hatás | magas |
+| 6 | A D+I4 lokalizációs többlete nem különböztethető meg az ensemble-hatástól (a D+D-hez mért különbség CI-je [−0,009; 0,044]) | közepes |
+| 7 | A H1 a lokalizációt nem javítja, a mikro-F1-et legfeljebb kissé | magas / közepes-alacsony |
+| 8 | Az ablációk (B, C, Ciso, E1-E6, E4_β, I1-I3) egyike sem különbözik szignifikánsan a D-től | magas, „nem kimutatható” értelemben |
+| 9 | A fő hibaforrás a szomszédos ülés foglaltsága | magas |
+| 10 | Az alap felosztás a zónaszinten kissé optimista (R2: −0,02) | közepes-magas |
+| 11 | Az I4-kapus kaszkád romlás nélkül megtakarítja a D-futások kb. harmadát | közepes |
+| 12 | A kampányközi romlás a térképes ágakat érinti, az I4-et nem | közepes |
+
+## 6. Korlátok és megjegyzések későbbi tesztekhez
+
+* Kevés független egység: 4 üres felvétel, a D és FP zónában 6-6 egyszemélyes felvétel.
+* Ágankénti 5 seed; a seedszórás (0,02-0,04) összemérhető a vizsgált hatásokkal. A seedek nem
+  független adatminták, ezért a p-értékek csak a tanítás véletlenségére vonatkoznak.
+* Csak felnőtt élő célpont, egy jármű (Toyota Prius), egy radarpozíció.
+* Az I4 és a B többnyire a 30 epochos korlátig tanul, esetleg alultanított.
+* Az E6 légzéstérképe a teljes 8 s-ból készül; ezt csak az E6x kerüli meg.
+* R2 és R1+R2 alatt nincs I4- és D+D-kontroll.
+* A kaszkád kapuküszöbe a korai leállásra is használt validációs halmazból jön.
+* A H1 nincs külön hangolva, a D hiperparamétereit örökli.
+
+## 7. Futtatás
 
 ```
-# 0) tesztek (szintetikus adaton, kb. 1 perc)
+# tesztek (szintetikus adaton, kb. 1 perc)
 python -m pytest tests -q
 
-# 1) a meglévő D futások ellenőrzése, a protokollnak megfelelők átvétele
-python check_runs.py --runs runs/cv_run --npz-dir "<NPZ>"
-python check_runs.py --runs runs/cv_run --npz-dir "<NPZ>" --adopt runs/exp
-
-# 2) pontfelhő-kinyerés és ellenőrző ábra (a futtató hiány esetén maga is elvégzi)
+# pontfelhő-kinyerés és ellenőrző ábra (a futtató hiány esetén maga is elvégzi)
 python extract_pointcloud.py --npz-dir "<NPZ>"
 python plot_pointcloud_check.py --npz-dir "<NPZ>" --out pointcloud_check.png
 
-# 3) füstpróba a valódi adaton: minden ág, 1 fold, 1 epoch (kimenet: runs/smoke)
+# füstpróba a valódi adaton: minden ág, 1 fold, 1 epoch
 python run_experiments.py --npz-dir "<NPZ>" --smoke
 
-# 4) a teljes kísérlet (21 tanított ág × 5 seed + A), folytatható
+# a teljes kísérlet, folytatható; részletekben is indítható
 python run_experiments.py --npz-dir "<NPZ>"
-#    vagy prioritás szerint, részletekben:
 python run_experiments.py --npz-dir "<NPZ>" --arms D,C,Ciso,E1,E2
-python run_experiments.py --npz-dir "<NPZ>" --arms I,E3,E5,E6
-python run_experiments.py --npz-dir "<NPZ>" --arms E4,B,F,A
 
-# 5) robusztusság (külön könyvtárba)
-python run_experiments.py --npz-dir "<NPZ>" --arms D --r1
-python run_experiments.py --npz-dir "<NPZ>" --arms D --r2
-python run_experiments.py --npz-dir "<NPZ>" --arms D,F1 --r1 --r2
+# robusztusság és hibrid
+python run_experiments.py --npz-dir "<NPZ>" --arms D --r1 --r2
+python run_experiments.py --npz-dir "<NPZ>" --arms H1
 
-# 6) összesítés
+# összesítés, késői fúzió, bootstrap
 python aggregate_results.py --root runs/exp
+python hybrid_oof.py --root runs/exp --cheap F2,I4,F1
+python bootstrap_csoport.py --B 2000
 ```
 
 Egyedi kombináció: `python exp_train.py --arm D --seed 42 --npz-dir "<NPZ>" --roi-mode pool --no-hard-neg`.
-A `--list` kapcsoló kiírja az összes ágat, a `--dry-run` a feloldott konfigurációkat.
+A `run_experiments.py --list` kiírja az összes ágat, a `--dry-run` a feloldott konfigurációkat. Egy
+D-futás (5 fold) GPU-n kb. 5-10 perc.
 
-## 6. A meglévő D futások (runs/cv_run/42–46)
-
-A `check_runs.py` minden seed summary.json-ját összeveti a D elvárt konfigurációjával
-(cross_attn_bias, roi_mode, önfigyelem, kemény negatív szorzók, zone_balance, augmentáció,
-epochok, tanulási ráta, batch, küszöb, bemenetek), és külön jelzi, ha a `fold_seed` nem egyezik
-a seeddel, ha a zónatérkép már nem létezik, vagy eltér a mostanitól (md5). A fix fold_seed=42-vel
-készült futások közül csak a 42-es felel meg az új protokollnak; a többit újra kell futtatni
-(a futtató ezt magától megteszi). A megfelelő futást az `--adopt` átveszi, így az nem fut újra.
-
-## 7. Becsült futási idő
-
-Mérési alap: a tesztkörnyezet 2 CPU-szálán egy D tanítólépés (batch 16) 0,92 s, egy kiértékelő
-lépés 0,29 s. Valódi adaton foldonként kb. 1 060 tanító és 265 validációs ablak van, vagyis egy
-epoch kb. 70 s 2 szálon. Átlagosan 15–20 epochot feltételezve (legfeljebb 30, türelem 6):
-
-| | egy D futás (5 fold) | teljes kísérlet (≈ 77 D-egyenértékű futás) | füstpróba (22 futás) |
-|---|---|---|---|
-| GPU (egy közép- vagy felsőkategóriás kártya, 4 adatbetöltő) | 5–10 perc | 7–13 óra | 10–15 perc |
-| CPU, 8 mag | 30–40 perc | 40–50 óra | 30–45 perc |
-| CPU, 2 mag | 85–115 perc | 110–150 óra | 1,5–2 óra |
-
-A D-egyenértékű terhelés ágankénti becslése: B 0,6; C és Ciso 0,8; E6 0,2 / 0,45 / 0,7;
-I4 és F elhanyagolható; a többi kb. 1. A futtató minden futás után kiírja az eltelt és a hátralévő
-időt; a füstpróba `history_fold0.csv` fájljának `sec` oszlopából a saját gépre pontos becslés adódik.
-
-## 8. A változtatások összefoglalója
-
-| Fájl | Függvény / osztály | Mi | Miért |
-|---|---|---|---|
-| exp_arms.py | `ARMS`, `EXTRA_ARMS`, `ALIASES`, `get_arm`, `expand_arms` | az összes ág a D-től való eltérésként | egy helyen látszik, mi változik; E4_6 = D nem fut kétszer |
-| exp_train.py | `resolve_cfg`, `cfg_hash` | a teljes feloldott konfiguráció, hash | a summary.json-ból utólag ellenőrizhető, mi futott; eltérő régi futás nem keveredik |
-| exp_train.py | `run_cv_exp`, `compute_weights` | a train_cpd tanítási ciklusa változatlan súlyozással, foldonkénti seeddel, foldszintű folytatással | azonos protokoll minden ágon, megszakítás után bitre azonos folytatás |
-| exp_train.py | `run_baseline_exp` | A ág seedenként, ugyanazokon a foldokon, a közös OOF-sémában | A ág összevethetősége |
-| exp_train.py | `measure_resources`, `count_flops` | paraméter, FLOPs (LSTM és figyelem helyesen), CPU-idő, bemeneti méret | KK1, 9. táblázat |
-| exp_train.py | `oof_frame` | Fold, Group, Seat_*, p_scene oszlopok | egységes séma, foldonkénti metrikák utólag |
-| exp_data.py | `protocol_folds`, `folds_hash` | a seed vezérli a foldot | 7. pont elvárása |
-| exp_data.py | `WindowDatasetExp` | a crop kiértékeléskor is | E6 |
-| exp_data.py | `build_fold_zone_map` | R1, tartalékkal | szivárgásmentes zónakalibráció |
-| exp_data.py | `scenario_groups` | R2 | közel azonos felvételek ne kerüljenek két oldalra |
-| exp_data.py | `PointCloudDataset`, `pointcloud_feat_stats` | F ág adatbetöltése, augmentáció, zónahozzárendelés | F1, F2 |
-| exp_metrics.py | `all_metrics`, `scene_metrics`, `localization_matrix` | önálló metrikák CSV-ből | az összesítés torch nélkül, bárhol |
-| cpd_model_zone_exp.py | `ZoneROICPDExp` | temporal = lstm / transformer (+PE) / mean, bemeneti részhalmazok | E3, E5, I1–I4 |
-| cpd_model_pointcloud.py | `PointNetZoneCPD` | PointNet-lite, zónánkénti pooling, „nincs pont” beágyazás | F1, F2 |
-| extract_pointcloud.py | `ca_cfar_2d`, `extract_window`, `zone_of_points`, `info_loss`, `extract_all` | CA-CFAR a resp_power térképen, K = 64 | F ág bemenete, 4.7 |
-| plot_pointcloud_check.py | | ellenőrző ábra | 4.8 |
-| run_experiments.py | | ágak × seedek, erőforrás ágonként, manifest, hibanapló, ETA | 6. pont |
-| aggregate_results.py | | long tábla, seed-szintű tábla, átlag ± szórás CSV + Markdown, zavar- és lokalizációs mátrix | 6. pont |
-| check_runs.py | | a D futások ellenőrzése és átvétele | D ág pontja |
-| tests/ | | 72 teszt: forward és alak minden ágra, paraméter-különbségek, fold-determinizmus, crop, R1/R2, metrika-egyezés, CFAR, végponttól végpontig füstpróba | 7. pont |
-
-## 10. Sűrű-ritka hibrid: H0 és H1 (kiegészítő vizsgálat)
-
-**H0, késői fúzió tanítás nélkül (`hybrid_oof.py`).** A kész OOF-predikciókból dolgozik, ezért
-csak a D és az olcsó ág (F2, F1 vagy I4) teljes futása kell hozzá. Azonos seednél a két ág
-ugyanazon a felosztáson és belső validáción futott; a szkript ezt ellenőrzi (Filename és Fold).
-Módszerek: átlag-fúzió; kaszkád, ahol az olcsó ág jelenetpontszáma kapuz, és a D csak az
-átengedett ablakokon fut; a kapuküszöb foldonként az olcsó ág BELSŐ VALIDÁCIÓS predikcióiból
-(a validációs élő ablakok r hányada jusson át, r = 1; 0,99; 0,95; 0,90), tesztcímke nélkül.
-Kimenet a `<root>/_hybrid/` alatt: összesítő tábla (átlag ± szórás, várható FLOPs és CPU-idő),
-komplementaritás (közös hibák, hibakorreláció, orákulum felső korlát), kaszkád-görbe,
-ábra (16 cm, 300 dpi) és az előre rögzített H1-döntés (`h0_decision.md`).
-
-```
-python hybrid_oof.py --root runs/exp --cheap F2,I4,F1
-```
-
-**Előre rögzített döntési szabály a H1-re:** az átlag-fúzió párosított javulása a D-hez képest a
-mikro-F1-ben vagy a kiegyensúlyozott lokalizációban átlagban nagyobb, mint a D seedek közötti
-szórása, és a seedek legalább 80%-ában pozitív.
-
-**H1, modellen belüli fúzió (`cpd_model_hybrid.py`, ág: `H1`).** A D zónatoken-útvonala
-(önfigyelés és fej nélkül) és az F zónatoken-útvonala zónánként összefűzve, vetítve (288 -> 144),
-majd a D-vel azonos ZoneSelfAttention és közös fej. Az építőelemek változatlanok (a teszt
-ellenőrzi, hogy az ágak tokenjei egyeznek a szülőmodellekével). Adatbetöltő:
-`exp_data.HybridDataset`; augmentációnál a pontfelhő ugyanazt a range-eltolást és erősítést
-kapja, mint a sűrű térkép ugyanabban a mintában (teszt: `tests/test_hybrid.py`). A H1 a D teljes
-költségét hordozza, számítást nem takarít meg; csak a pontosságra vonatkozó kérdést vizsgálja.
-Kiegészítő ág: az `--arms all` nem futtatja, csak kifejezett kérésre:
-
-```
-python run_experiments.py --npz-dir "<NPZ>" --arms H1
-```
-
-A H1 hozzáadása a meglévő ágak konfigurációs hash-ét nem változtatja meg (ellenőrizve), így a
-már kész futások folytatása és kihagyása változatlanul működik.
-
-**Eredmények (2026-10-19):** H1, H1_R1, H1_R2, H1_R1_R2 (seed 42–46) és a D+D kontroll elkészült;
-az elemzés a `hibrid_atfogo_elemzes.md`-ben, a táblák a `runs/exp/_hybrid/` alatt, az elemző
-szkriptek a `runs/exp/_hybrid/_scripts/` alatt (`dd_control.py`, `h1_compare.py`, `h1_breakdown.py`).
-
-## 9. A dolgozat szövegét érintő következmények
-
-1. **3.7 Ismételhetőség**: a jelenlegi mondat („A foldok felosztását és a modell tanítását külön
-   véletlenmag vezérli”) az új protokollal már nem igaz. Javaslat: „A foldok felosztását, a belső
-   validációs leválasztást, az inicializálást és az augmentációt ugyanaz a véletlenmag (seed)
-   vezérli, így azonos seed mellett minden kísérleti ág ugyanazt a felosztást kapja. Az eredményeket
-   öt seeddel (42–46) megismételve, átlag ± szórás formában közöljük; a szórás így a tanítás és a
-   felosztás véletlenségét együtt tartalmazza.”
-2. **3.6, a 7. táblázat utáni bekezdés**: 0,58 GFLOP helyett 0,625 GFLOP (az LSTM 44,2 MFLOP-ja és
-   az önfigyelem korábban kimaradt a számlálásból). A 283 009 paraméter és a 7. táblázat helyes.
-3. **3.4, utolsó bekezdés**: a megvalósított pontfelhő ablakonként 64 × 5 = 320 érték (1 280 B),
-   nem frame-enként 80 × 64 × 5. A sűrű bemenet (36 864 érték) így kb. 115-ször nagyobb, a
-   „nagyságrendileg azonos” állítást át kell írni.
-4. **8. táblázat, F sor és az utána álló bekezdés**: az F ág most az egyesített adathalmazon,
-   azonos protokollal fut (F1, F2), a [PÓTOLNI] megjegyzés feloldható. Érdemes a Ciso, E5, E6 és I
-   ágakat is felvenni a táblázatba.
-5. **3.9 (iii) és (iv)**: a foldonkénti kalibráció (R1) és a szcenárió-csoportosítás (R2) már
-   futtatható; a korlátok bekezdése az eredményekkel kiegészíthető.
-6. **2. táblázat [PÓTOLNI]**: az adcRecord.cfg alapján kezdőfrekvencia 58 GHz, meredekség
-   160 MHz/µs. A 256 mintás felvétel a 13,1 µs-os rámpába 25 Msps mellett fér bele (63 kihagyott
-   minta + 256 minta = 12,8 µs), így a mintavételezett sávszélesség kb. 1,64 GHz, a
-   távolságfelbontás kb. 9,2 cm. A mintavételi frekvencia következtetett érték, a TI
-   dokumentációjával érdemes megerősíteni.
