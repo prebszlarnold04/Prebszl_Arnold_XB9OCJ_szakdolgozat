@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 aggregated_dataset_extractor.py – egységes nyers ADC -> feature kinyerő a Zala CPD adathalmazokhoz
 ================================================================================
